@@ -1530,7 +1530,7 @@ const actions = {
       open.length ? `• ${open.length} open loan(s) totalling ${fmt(sum(open, li => li.balance))} will be marked paid via payout deduction (dated Dec 31).` : '',
       unpaidDues.length ? `• Note: ${unpaidDues.length} member(s) have not completed their dues — payouts use actual contributions.` : '',
       '',
-      'A backup file will be downloaded first. The active year will then switch to ' + (year + 1) + '.',
+      `A backup file will be downloaded first. The active year will then switch to ${year + 1}, with contributions from Jan to ${MONTHS[endMonth() - 1]}.`,
     ].filter(x => x !== '').join('\n');
     if (!confirm(msg)) return;
 
@@ -1548,6 +1548,7 @@ const actions = {
     });
     S().openingByYear[String(year + 1)] = f.retained;
     S().year = year + 1;
+    S().startMonth = 1; // a late start only applies to the first year; every later year runs from January
     commit(`Year ${year} closed. ${fmt(f.retained)} carried over to ${year + 1}.`);
   },
   'view-history': ({ index }) => {

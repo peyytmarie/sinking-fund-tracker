@@ -73,6 +73,7 @@ Last year's carry-over is shared per head along with the interest, so the fund n
    - downloads a backup,
    - marks open loans as paid by payout deduction,
    - saves the payout record,
-   - starts next year with the 10% carry-over.
+   - starts next year with the 10% carry-over,
+   - resets the first contribution month to January (a late start like May only applies to the first year).
 
 Click a member's name on the Dashboard to see a printable **statement** you can send them.
