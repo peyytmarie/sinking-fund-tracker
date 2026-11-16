@@ -43,6 +43,7 @@ function defaultState() {
       perHead: 300, // minimum contribution per head per payday
       frequency: 'semimonthly', // or 'monthly'
       startMonth: 1,
+      endMonth: 11, // last contribution month; December is for the year-end party and share-out
       rates: { 1: 5, 2: 4, 3: 3 }, // % per month, by term in months
       retentionPct: 10,
       reservePct: 20, // share of cash on hand that is never lent out
@@ -125,6 +126,18 @@ const minDues = m => round2((Number(m.heads) || 0) * S().perHead);
 /** What a member pays each payday: their chosen amount, never below the minimum for their heads. */
 const duesOf = m => Math.max(round2(Number(m.amount) || 0), minDues(m));
 const perPayday = () => (S().frequency === 'monthly' ? 'month' : 'payday');
+const endMonth = () => Number(S().endMonth) || 12;
+// Loans must be fully repaid by the end of the last contribution month, so nothing is still owed in December.
+const loanDeadline = date => toISO(new Date(Number(date.slice(0, 4)), endMonth(), 0));
+const lastLoanDate = date => toISO(new Date(Number(date.slice(0, 4)), endMonth() - 1, 0));
+/** Longest term (months) a loan released on `date` can have and still be paid off by the deadline; 0 = too late. */
+const maxTermFor = date => [3, 2, 1].find(t => addMonths(date, t) <= loanDeadline(date)) || 0;
+function loanTermProblem(date, term) {
+  const max = maxTermFor(date);
+  if (!max) return `Loans close on ${fmtDate(lastLoanDate(date))} so everything is paid by ${fmtDate(loanDeadline(date))}.`;
+  if (term > max) return `A loan released on ${fmtDate(date)} can be at most ${max} month${max > 1 ? 's' : ''} so it's paid by ${fmtDate(loanDeadline(date))}.`;
+  return '';
+}
 
 // Paydays are keyed "2026-06-2" (June, 2nd payday). A contribution's `period` says which payday it pays for,
 // which can differ from the date it was paid (late payments). Monthly funds use "-1" only.
@@ -141,7 +154,7 @@ function paydayDueDate(p) {
 }
 function paydaysOfYear() {
   const out = [];
-  for (let m = Number(S().startMonth) || 1; m <= 12; m++) for (const n of isMonthly() ? [1] : [1, 2]) out.push(`${Y()}-${pad(m)}-${n}`);
+  for (let m = Number(S().startMonth) || 1; m <= endMonth(); m++) for (const n of isMonthly() ? [1] : [1, 2]) out.push(`${Y()}-${pad(m)}-${n}`);
   return out;
 }
 /** Paydays due so far that a member hasn't fully covered, with the shortfall for each. */
@@ -209,7 +222,7 @@ function periodsDue(asOf, joined) {
     if (jy === year) startM = Math.max(startM, Number(joined.slice(5, 7)));
   }
   let count = 0;
-  for (let m = startM; m <= 12; m++) {
+  for (let m = startM; m <= endMonth(); m++) {
     const lastDay = new Date(year, m, 0).getDate();
     const dueDays = S().frequency === 'monthly' ? [lastDay] : [15, lastDay];
     for (const day of dueDays) if (`${year}-${pad(m)}-${pad(day)}` <= asOf) count++;
@@ -577,6 +590,7 @@ function updateCalc() {
   if (!(amount > 0)) { box.innerHTML = '<p class="small muted">Enter an amount to see the interest and schedule.</p>'; return; }
   const li = loanInfo({ id: '__calc__', principal: amount, term, rate: rateFor(term), date: todayISO() });
   const fits = amount <= loanable + EPS;
+  const problem = loanTermProblem(todayISO(), term);
   box.innerHTML = `
     <div class="preview">
       <span>Interest (${rateFor(term)}% × ${term} mo)</span><span class="num">${fmt(li.interest)}</span>
@@ -585,7 +599,8 @@ function updateCalc() {
     </div>
     <p style="margin-top:10px">${fits
       ? `<span class="alert-chip good">✅ Within the loanable amount · ${fmt(round2(loanable - amount))} left after this</span>`
-      : `<span class="alert-chip bad">⛔ ${fmt(round2(amount - loanable))} over the loanable amount</span>`}</p>`;
+      : `<span class="alert-chip bad">⛔ ${fmt(round2(amount - loanable))} over the loanable amount</span>`}</p>
+    ${problem ? `<p style="margin-top:6px"><span class="alert-chip bad">⛔ ${problem}</span></p>` : ''}`;
 }
 
 const ACTIVITY_ICON = { 'Contribution': '🪙', 'Loan released': '💸', 'Loan payment': '↩️', 'Other income': '➕', 'Expense': '🧾', 'Deduction': '➖' };
@@ -748,7 +763,7 @@ const views = {
       .filter(x => !ui.contribFilter || x.memberId === ui.contribFilter)
       .sort(byDate).reverse();
     const startM = Number(S().startMonth) || 1;
-    const months = MONTHS.map((n, i) => i + 1).filter(m => m >= startM);
+    const months = MONTHS.map((n, i) => i + 1).filter(m => m >= startM && m <= endMonth());
     const contribsY = state.contributions.filter(inYear);
     const grid = activeMembers().map(m => {
       const cells = months.map(mo => round2(sum(contribsY.filter(x => x.memberId === m.id && Number(periodOf(x).slice(5, 7)) === mo), x => x.amount)));
@@ -947,7 +962,7 @@ const views = {
       <section class="section">
         <div class="section-head"><h2>Distribution per member</h2>
           <div class="actions">
-            <label class="inline"><input type="checkbox" data-action="toggle-remaining" ${ui.includeRemainingDues ? 'checked' : ''}> Project full-year dues (assume everyone pays through Dec)</label>
+            <label class="inline"><input type="checkbox" data-action="toggle-remaining" ${ui.includeRemainingDues ? 'checked' : ''}> Project full-year dues (assume everyone pays through ${MONTHS[endMonth() - 1]})</label>
             <button data-action="print">Print</button>
             ${closed ? '' : `<button class="danger solid" data-action="close-year" ${state.members.length ? '' : 'disabled'}>Close year ${Y()}…</button>`}
           </div>
@@ -1002,6 +1017,8 @@ const views = {
               <select id="year" name="year">${[...years].sort().map(y => `<option ${y === Y() ? 'selected' : ''}>${y}</option>`).join('')}</select></div>
             <div class="field"><label for="startMonth">First contribution month</label>
               <select id="startMonth" name="startMonth">${MONTHS.map((m, i) => `<option value="${i + 1}" ${s.startMonth == i + 1 ? 'selected' : ''}>${m}</option>`).join('')}</select></div>
+            <div class="field"><label for="endMonth">Last contribution month</label>
+              <select id="endMonth" name="endMonth">${MONTHS.map((m, i) => `<option value="${i + 1}" ${endMonth() === i + 1 ? 'selected' : ''}>${m}</option>`).join('')}</select></div>
             <div class="field"><label for="perHead">Minimum per head per payday (₱)</label><input id="perHead" name="perHead" type="number" min="0" step="0.01" value="${s.perHead}"></div>
             <div class="field"><label for="frequency">Schedule</label>
               <select id="frequency" name="frequency">
@@ -1185,7 +1202,8 @@ function loanForm(cash) {
       <div class="field"><label for="f-principal">Amount borrowed (₱)</label><input id="f-principal" name="principal" type="number" min="1" step="0.01" required>
         <div class="help">Loanable now: ${fmt(loanableOf({ cash }).amount)} (cash ${fmt(cash)} − ${reservePct()}% reserve)</div></div>
       <div class="field"><label for="f-term">Term</label>
-        <select id="f-term" name="term">${[1, 2, 3].map(t => `<option value="${t}">${t} month${t > 1 ? 's' : ''} — ${rateFor(t)}% per month</option>`).join('')}</select></div>
+        <select id="f-term" name="term">${[1, 2, 3].map(t => `<option value="${t}">${t} month${t > 1 ? 's' : ''} — ${rateFor(t)}% per month</option>`).join('')}</select>
+        <div class="help">Must be paid by ${fmtDate(loanDeadline(defaultDateInYear()))}. Last release ${fmtDate(lastLoanDate(defaultDateInYear()))}.</div></div>
     </div>
     <div class="field"><label for="f-note">Note</label><input id="f-note" name="note" placeholder="optional"></div>
     <div class="preview" id="loan-preview"></div>`;
@@ -1195,8 +1213,12 @@ function loanPreview(form) {
   const principal = parseAmount(form.principal.value) || 0;
   const term = Number(form.term.value);
   const date = form.date.value || todayISO();
+  const max = maxTermFor(date);
+  [...form.term.options].forEach(o => { o.disabled = Number(o.value) > max; });
+  const problem = loanTermProblem(date, term);
   const li = loanInfo({ id: '__preview__', principal, term, rate: rateFor(term), date });
   form.querySelector('#loan-preview').innerHTML = `
+    ${problem ? `<span class="bad" style="grid-column:1/-1">⛔ ${problem}</span>` : ''}
     <span>Interest (${rateFor(term)}% × ${term} mo)</span><span class="num">${fmt(li.interest)}</span>
     <span class="total">Total to repay</span><span class="num total">${fmt(li.totalDue)}</span>
     ${li.schedule.map(s => `<span class="muted">Installment ${s.no} — due ${fmtDate(s.date)}</span><span class="num muted">${fmt(s.amount)}</span>`).join('')}`;
@@ -1406,6 +1428,8 @@ const actions = {
         if (!d.memberId) return fail('Please choose the borrower.');
         if (!d.date) return fail('Please enter the release date.');
         if (!(principal > 0)) return fail('Amount must be more than zero.');
+        const problem = loanTermProblem(d.date, term);
+        if (problem) return fail(problem);
         const lo = loanableOf(c);
         if (principal > lo.amount + EPS && !confirm(`This is more than the loanable amount (${fmt(lo.amount)}, keeping ${reservePct()}% of cash in reserve). Release anyway?`)) return false;
         state.loans.push({ id: uid(), ts: Date.now(), memberId: d.memberId, date: d.date, principal, term, rate: rateFor(term), note: d.note.trim() });
@@ -1655,10 +1679,12 @@ view.addEventListener('submit', e => {
   if (!(retention >= 0 && retention <= 100)) return alert('Retention must be between 0 and 100%.');
   if (!(reserve >= 0 && reserve <= 100)) return alert('Cash reserve must be between 0 and 100%.');
   if (rates.some(r => !(r >= 0))) return alert('Interest rates must be numbers.');
+  if (Number(f.endMonth) < Number(f.startMonth)) return alert('The last contribution month can\'t be before the first.');
   s.fundName = f.fundName.trim();
   s.perHead = perHead;
   s.frequency = f.frequency;
   s.startMonth = Number(f.startMonth);
+  s.endMonth = Number(f.endMonth);
   s.retentionPct = retention;
   s.reservePct = reserve;
   rates.forEach((r, i) => { s.rates[i + 1] = r; });
@@ -1686,7 +1712,7 @@ function sampleData() {
   s.members = names.map(([name, heads, amount], i) => ({ id: uid(), name, heads, amount, joined: '', notes: '', ts: i }));
   const today = todayISO();
   let ts = 1;
-  for (let m = 1; m <= 12; m++) {
+  for (let m = 1; m <= s.settings.endMonth; m++) {
     for (const day of [15, new Date(year, m, 0).getDate()]) {
       const date = `${year}-${pad(m)}-${pad(day)}`;
       if (date > today) continue;
