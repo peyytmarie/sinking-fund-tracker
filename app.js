@@ -55,6 +55,7 @@ function defaultState() {
     payments: [],      // { id, loanId, date, amount, note, ts }
     others: [],        // { id, date, type: 'in'|'out', amount, description, ts }
     deductions: [],    // { id, date, amount, description, memberIds, ts } money taken out of the fund for a group purpose; memberIds = who shares it (empty = everyone)
+    topups: [],        // { id, memberId, date, amount, note, ts } money a member pays in to cover what they owe after deductions
     history: [],       // closed-year snapshots
   };
 }
@@ -249,6 +250,7 @@ function compute({ includeRemainingDues = false } = {}) {
   const paysY = state.payments.filter(inYear);
   const othersY = state.others.filter(inYear);
   const deductionsY = state.deductions.filter(inYear);
+  const topupsY = state.topups.filter(inYear);
 
   const opening = openingCarryOver();
   const totalContrib = round2(sum(contribsY, c => c.amount));
@@ -262,8 +264,9 @@ function compute({ includeRemainingDues = false } = {}) {
   const otherOut = round2(sum(othersY.filter(o => o.type === 'out'), o => o.amount));
   const otherNet = round2(otherIn - otherOut);
   const totalDeducted = round2(sum(deductionsY, x => x.amount));
+  const totalTopups = round2(sum(topupsY, t => t.amount));
 
-  const cash = round2(opening + totalContrib + paymentsIn + otherIn - loansReleased - otherOut - totalDeducted);
+  const cash = round2(opening + totalContrib + totalTopups + paymentsIn + otherIn - loansReleased - otherOut - totalDeducted);
   const openLoans = loanInfos.filter(li => li.balance > EPS);
   const principalOutstanding = round2(sum(openLoans, li => li.principalBalance));
   const interestReceivable = round2(sum(openLoans, li => li.interestBalance));
@@ -281,8 +284,9 @@ function compute({ includeRemainingDues = false } = {}) {
     const remainingDues = round2(Math.max(0, expectedFull - contrib));
     const memberLoans = openLoans.filter(li => li.loan.memberId === m.id);
     const loanBalance = round2(sum(memberLoans, li => li.balance));
+    const topup = round2(sum(topupsY.filter(t => t.memberId === m.id), t => t.amount));
     return {
-      member: m, heads, contrib, expected, expectedFull, remainingDues,
+      member: m, heads, contrib, topup, expected, expectedFull, remainingDues,
       arrears: round2(Math.max(0, expected - contrib)),
       advance: round2(Math.max(0, contrib - expected)),
       loanBalance, openLoanCount: memberLoans.length,
@@ -293,10 +297,8 @@ function compute({ includeRemainingDues = false } = {}) {
 
   const projectedContrib = round2(totalContrib + (includeRemainingDues ? sum(rows, r => r.remainingDues) : 0));
   const earningsPool = round2(opening + interestTotal + otherNet);
-  const totalBalance = round2(projectedContrib + earningsPool - totalDeducted);
+  const totalBalance = round2(projectedContrib + totalTopups + earningsPool - totalDeducted);
   const retentionRate = (Number(s.retentionPct) || 0) / 100;
-  const retained = round2(totalBalance * retentionRate);
-  const distributable = round2(totalBalance - retained);
   const earningsPerHead = totalHeads ? earningsPool / totalHeads : 0;
   // Deductions are taken from the contributions of the members sharing them, split equally per member
   // whatever their heads (not from the earnings).
@@ -308,19 +310,30 @@ function compute({ includeRemainingDues = false } = {}) {
 
   for (const r of rows) {
     r.deductionShare = round2(deductionShares.get(r.member.id) || 0);
-    r.netContribution = round2(r.contrib - r.deductionShare - r.loanBalance);
-    const contribForShare = r.contrib + (includeRemainingDues ? r.remainingDues : 0) - r.deductionShare;
+    r.netContribution = round2(r.contrib + r.topup - r.deductionShare - r.loanBalance);
+    const contribForShare = r.contrib + (includeRemainingDues ? r.remainingDues : 0) + r.topup - r.deductionShare;
     r.contribForShare = round2(contribForShare);
     r.earningsShare = round2(earningsPerHead * r.heads);
     r.grossShare = round2(contribForShare + r.earningsShare);
-    r.retainedShare = round2(r.grossShare * retentionRate);
+    // The carry-over is only taken from positive shares, so a member who owes doesn't shrink it.
+    r.retainedShare = round2(Math.max(0, r.grossShare) * retentionRate);
     r.netShare = round2(r.grossShare - r.retainedShare);
     r.payout = round2(r.netShare - r.loanBalance);
+    // Owed: what the member must pay in (a top-up) so their payout is exactly zero. A top-up adds to their
+    // share like a contribution, so when it also has to cover a loan, the carry-over % applies to it too.
+    r.owed = 0;
+    if (r.payout < -EPS) {
+      const keep = 1 - retentionRate;
+      const need = r.loanBalance > EPS && keep > EPS ? r.loanBalance / keep - r.grossShare : -r.grossShare;
+      r.owed = Math.ceil(round2(need) * 100 - 1e-6) / 100;
+    }
   }
+  const retained = round2(sum(rows, r => r.retainedShare));
+  const distributable = round2(totalBalance - retained);
 
   return {
     today, totalHeads, opening, totalContrib, loansReleased, paymentsIn, interestCollected,
-    otherIn, otherOut, otherNet, totalDeducted, cash, principalOutstanding, interestReceivable, fundValue,
+    otherIn, otherOut, otherNet, totalDeducted, totalTopups, cash, principalOutstanding, interestReceivable, fundValue,
     interestTotal, earningsPool, totalBalance, retained, distributable, earningsPerHead,
     retentionRate, projectedContrib, fullPeriods, rows, loanInfos, openLoans, infoById,
   };
@@ -346,6 +359,9 @@ function ledgerRows() {
   }
   for (const x of state.deductions.filter(inYear)) {
     rows.push({ date: x.date, ts: x.ts, kind: 'Deduction', who: '', desc: x.description || '', inAmt: 0, outAmt: x.amount });
+  }
+  for (const t of state.topups.filter(inYear)) {
+    rows.push({ date: t.date, ts: t.ts, kind: 'Top-up', who: memberName(t.memberId), desc: `Covers their share of deductions${t.note ? ' · ' + t.note : ''}`, inAmt: t.amount, outAmt: 0 });
   }
   rows.sort(byDate);
   let bal = openingCarryOver();
@@ -419,6 +435,7 @@ const EDIT_ACTIONS = new Set([
   'add-member', 'edit-member', 'delete-member', 'add-contribution', 'edit-contribution', 'delete-contribution',
   'bulk-contribution', 'add-loan', 'pay-loan', 'add-other', 'delete-other', 'close-year', 'import-json', 'load-sample', 'reset',
   'delete-payment', 'delete-loan', 'pay-from-details', 'add-viewer', 'remove-viewer', 'add-deduction', 'edit-deduction', 'delete-deduction',
+  'add-topup', 'delete-topup', 'topup-from-statement',
 ]);
 
 function applyReadOnly(root) {
@@ -511,6 +528,7 @@ function growthSeries() {
   state.payments.filter(inYear).forEach(p => { const li = infoById.get(p.loanId); if (li) add(p.date, p.amount * li.interestShare); });
   state.others.filter(inYear).forEach(o => add(o.date, o.type === 'in' ? o.amount : -o.amount));
   state.deductions.filter(inYear).forEach(x => add(x.date, -x.amount));
+  state.topups.filter(inYear).forEach(t => add(t.date, t.amount));
   const start = `${Y()}-01-01`;
   let v = openingCarryOver();
   const pts = [{ date: start, value: v }];
@@ -603,7 +621,7 @@ function updateCalc() {
     ${problem ? `<p style="margin-top:6px"><span class="alert-chip bad">⛔ ${problem}</span></p>` : ''}`;
 }
 
-const ACTIVITY_ICON = { 'Contribution': '🪙', 'Loan released': '💸', 'Loan payment': '↩️', 'Other income': '➕', 'Expense': '🧾', 'Deduction': '➖' };
+const ACTIVITY_ICON = { 'Contribution': '🪙', 'Loan released': '💸', 'Loan payment': '↩️', 'Other income': '➕', 'Expense': '🧾', 'Deduction': '➖', 'Top-up': '🩹' };
 
 const views = {
   dashboard() {
@@ -615,6 +633,7 @@ const views = {
     }
     const overdue = c.openLoans.filter(li => li.status === 'overdue');
     const behind = c.rows.filter(r => r.arrears > EPS);
+    const owing = c.rows.filter(r => r.owed > EPS);
     const recent = ledgerRows().slice(-7).reverse();
     const year = Number(Y());
     const today = parseISO(c.today);
@@ -659,7 +678,8 @@ const views = {
       <section class="section alerts">
         ${overdue.map(li => `<span class="alert-chip bad">⏰ ${esc(memberName(li.loan.memberId))}'s loan payment is overdue · ${fmt(li.dueNow)}</span>`).join('')}
         ${behind.map(r => `<span class="alert-chip warn">⚠️ ${esc(r.member.name)} is behind by ${fmt(r.arrears)}</span>`).join('')}
-        ${!overdue.length && !behind.length ? '<span class="alert-chip good">✅ Everyone is up to date — nice!</span>' : ''}
+        ${owing.map(r => `<span class="alert-chip bad">💸 ${esc(r.member.name)} owes the fund ${fmt(r.owed)} after deductions</span>`).join('')}
+        ${!overdue.length && !behind.length && !owing.length ? '<span class="alert-chip good">✅ Everyone is up to date — nice!</span>' : ''}
       </section>
 
       <section class="section grid-2">
@@ -695,7 +715,8 @@ const views = {
         <div class="member-grid">
           ${c.rows.map(r => {
             const pct = r.expectedFull > EPS ? Math.min(100, r.contrib / r.expectedFull * 100) : 0;
-            const status = r.arrears > EPS ? `<span class="badge warn">Behind ${fmt(r.arrears)}</span>` : '<span class="badge good">On track</span>';
+            const status = r.owed > EPS ? '<span class="badge bad">Needs top-up</span>'
+              : r.arrears > EPS ? `<span class="badge warn">Behind ${fmt(r.arrears)}</span>` : '<span class="badge good">On track</span>';
             return `<button type="button" class="card member-card" data-action="statement" data-id="${r.member.id}">
               <div class="member-top">
                 <span class="avatar" aria-hidden="true">${esc(initials(r.member.name))}</span>
@@ -706,14 +727,16 @@ const views = {
               <div class="meter"><i style="width:${pct.toFixed(1)}%"></i></div>
               <div class="meter-label"><span>${fmt(r.contrib)} saved</span><span>${Math.round(pct)}% of ${fmt(r.expectedFull)}</span></div>
               <div class="member-foot">
-                <div><div class="label">Projected Dec share</div><div class="payout">${fmt(r.payout)}</div></div>
+                ${r.owed > EPS
+                  ? `<div><div class="label">Owes the fund</div><div class="payout bad">${fmt(r.owed)}</div></div>`
+                  : `<div><div class="label">Projected Dec share</div><div class="payout">${fmt(r.payout)}</div></div>`}
                 ${status}
               </div>
             </button>`;
           }).join('')}
         </div>
         ${upcomingMembers().length ? `<p class="small muted" style="margin-top:8px">🗓️ Joining a later cycle: ${upcomingMembers().map(m => `<strong>${esc(m.name)}</strong> (${startYear(m)})`).join(', ')}. They're not part of ${Y()}'s numbers.</p>` : ''}
-        <p class="small muted" style="margin-top:8px">Tap a member to see their full statement. Shares include contributions + interest per head, minus the ${S().retentionPct}% carry-over and any unpaid loan.</p>
+        <p class="small muted" style="margin-top:8px">Tap a member to see their full statement. Shares include contributions + interest per head, minus their share of fund deductions, the ${S().retentionPct}% carry-over and any unpaid loan. A member whose deductions are more than their share owes the fund a top-up.</p>
       </section>
 
       <section class="section">
@@ -935,6 +958,7 @@ const views = {
             <span>Member contributions${ui.includeRemainingDues ? ' (incl. remaining dues)' : ''}</span><span class="num">${fmt(c.projectedContrib)}</span>
             <span>Loan interest (collected ${fmt(c.interestCollected)} + to collect ${fmt(c.interestReceivable)})</span><span class="num">${fmt(c.interestTotal)}</span>
             ${c.otherNet ? `<span>Other income − expenses</span><span class="num">${fmt(c.otherNet)}</span>` : ''}
+            ${c.totalTopups > EPS ? `<span>Member top-ups</span><span class="num">${fmt(c.totalTopups)}</span>` : ''}
             ${c.totalDeducted > EPS ? `<span>Fund deductions</span><span class="num bad">− ${fmt(c.totalDeducted)}</span>` : ''}
             <div class="sep"></div>
             <span class="big">Total fund balance</span><span class="num big">${fmt(c.totalBalance)}</span>
@@ -955,6 +979,7 @@ const views = {
             <li><strong>Gross share</strong> = own contributions${c.totalDeducted > EPS ? ' − their share of fund deductions' : ''} + (per-head earnings × heads)</li>
             <li><strong>Net share</strong> = gross share − ${pct}% retained for ${next}</li>
             <li><strong>Payout</strong> = net share − any unpaid loan balance (deducted)</li>
+            ${c.totalDeducted > EPS ? `<li>If deductions are more than a member's share, they <strong>owe the fund</strong> and pay a top-up before the year is closed. The ${pct}% is only taken from positive shares, so the carry-over stays whole.</li>` : ''}
           </ul>
         </div>
       </section>
@@ -976,14 +1001,17 @@ const views = {
             <td class="num">${fmt(r.grossShare)}</td><td class="num warn">− ${fmt(r.retainedShare)}</td>
             <td class="num">${fmt(r.netShare)}</td>
             <td class="num ${r.loanBalance > EPS ? 'bad' : 'muted'}">${r.loanBalance > EPS ? '− ' + fmt(r.loanBalance) : '—'}</td>
-            <td class="num"><strong>${fmt(r.payout)}</strong></td></tr>`).join('')}</tbody>
+            <td class="num">${r.owed > EPS
+              ? `<strong class="bad">Owes ${fmt(r.owed)}</strong>${closed ? '' : `<div><button class="sm" data-action="add-topup" data-id="${r.member.id}">Record top-up</button></div>`}`
+              : `<strong>${fmt(Math.max(0, r.payout))}</strong>`}${r.topup > EPS ? `<div class="small muted">incl. ${fmt(r.topup)} top-up</div>` : ''}</td></tr>`).join('')}</tbody>
           <tfoot><tr><td>Total</td><td class="num">${c.totalHeads}</td><td class="num">${fmt(sum(c.rows, r => r.contribForShare))}</td>
             <td class="num">${fmt(sum(c.rows, r => r.earningsShare))}</td><td class="num">${fmt(sum(c.rows, r => r.grossShare))}</td>
             <td class="num">− ${fmt(sum(c.rows, r => r.retainedShare))}</td><td class="num">${fmt(sum(c.rows, r => r.netShare))}</td>
-            <td class="num">− ${fmt(sum(c.rows, r => r.loanBalance))}</td><td class="num">${fmt(sum(c.rows, r => r.payout))}</td></tr></tfoot>
+            <td class="num">− ${fmt(sum(c.rows, r => r.loanBalance))}</td><td class="num">${fmt(sum(c.rows, r => Math.max(0, r.payout)))}</td></tr></tfoot>
         </table></div>
         <p class="small muted" style="margin-top:6px">
-          Cash needed for payouts: <strong>${fmt(sum(c.rows, r => r.payout))}</strong>.
+          ${c.rows.some(r => r.owed > EPS) ? `<span class="bad"><strong>${c.rows.filter(r => r.owed > EPS).length} member(s) owe the fund ${fmt(sum(c.rows, r => r.owed))} in total.</strong> Record their top-ups before closing the year.</span><br>` : ''}
+          Cash needed for payouts: <strong>${fmt(sum(c.rows, r => Math.max(0, r.payout)))}</strong>.
           ${ui.includeRemainingDues ? '' : `Cash on hand now: <strong>${fmt(c.cash)}</strong>.`}
           Open loans are assumed settled by December — unpaid balances are deducted from the borrower's payout.
         </p>
@@ -1004,7 +1032,7 @@ const views = {
   settings() {
     const s = S();
     const years = new Set([Y(), String(new Date().getFullYear()), ...state.history.map(h => String(h.year)), ...state.history.map(h => String(h.year + 1))]);
-    for (const k of ['contributions', 'loans', 'payments', 'others', 'deductions']) state[k].forEach(r => r.date && years.add(r.date.slice(0, 4)));
+    for (const k of ['contributions', 'loans', 'payments', 'others', 'deductions', 'topups']) state[k].forEach(r => r.date && years.add(r.date.slice(0, 4)));
     return `
       <section class="section grid-2">
         <form class="card pad" id="settings-form">
@@ -1088,7 +1116,61 @@ function deductionsCard() {
         <tfoot><tr><td colspan="3">Total deducted ${Y()}</td><td class="num">${fmt(sum(list, x => x.amount))}</td><td></td></tr></tfoot>
       </table></div>` : `<p class="muted small" style="margin-bottom:12px">No deductions in ${Y()}.</p>`}
       <div class="actions"><button data-action="add-deduction">+ Add deduction</button></div>
+      ${topupsSection()}
     </div>`;
+}
+
+function topupsSection() {
+  const list = state.topups.filter(inYear).sort(byDate);
+  const owing = compute().rows.filter(r => r.owed > EPS);
+  if (!list.length && !owing.length) return '';
+  return `
+      <h3 style="margin:20px 0 8px">Member top-ups</h3>
+      <p class="muted small" style="margin-bottom:10px">When a member's share of the deductions is more than their share of the fund, they owe the difference. They pay it in as a top-up so they close the year with no debt. Top-ups count as their own money, so the carry-over isn't touched.</p>
+      ${owing.length ? `<div class="alerts" style="margin-bottom:10px">${owing.map(r => `<span class="alert-chip bad">💸 ${esc(r.member.name)} owes ${fmt(r.owed)}</span>`).join('')}</div>` : ''}
+      ${list.length ? `<div class="table-wrap" style="margin-bottom:12px"><table>
+        <thead><tr><th>Date</th><th>Member</th><th>Note</th><th class="num">Amount</th><th></th></tr></thead>
+        <tbody>${list.map(t => `<tr><td>${fmtDate(t.date)}</td><td>${esc(memberName(t.memberId))}</td><td class="small muted">${esc(t.note || '')}</td><td class="num">${fmt(t.amount)}</td>
+          <td><div class="row-actions"><button class="sm danger" data-action="delete-topup" data-id="${t.id}">Delete</button></div></td></tr>`).join('')}</tbody>
+        <tfoot><tr><td colspan="3">Total top-ups ${Y()}</td><td class="num">${fmt(sum(list, t => t.amount))}</td><td></td></tr></tfoot>
+      </table></div>` : ''}
+      <div class="actions"><button data-action="add-topup">+ Record top-up</button></div>`;
+}
+
+function openTopup(memberId) {
+  const owedOf = id => compute().rows.find(r => r.member.id === id)?.owed || 0;
+  const owed = memberId ? owedOf(memberId) : 0;
+  openModal({
+    title: 'Record top-up', submitLabel: 'Record',
+    body: `
+      <p class="small muted" style="margin-bottom:12px">Money a member pays into the fund to cover what they owe after the deductions.</p>
+      <div class="field"><label for="f-member">Member</label><select id="f-member" name="memberId" required>${memberOptions(memberId)}</select>
+        <div class="help" id="topup-owed"></div></div>
+      <div class="fields">
+        <div class="field"><label for="f-date">Date paid</label><input id="f-date" name="date" type="date" value="${defaultDateInYear()}" required></div>
+        <div class="field"><label for="f-amount">Amount (₱)</label><input id="f-amount" name="amount" type="number" min="0.01" step="0.01" value="${owed > EPS ? owed : ''}" required></div>
+      </div>
+      <div class="field"><label for="f-note">Note</label><input id="f-note" name="note" placeholder="optional, e.g. paid via GCash"></div>`,
+    onInput: form => {
+      const id = form.memberId.value;
+      const o = id ? owedOf(id) : 0;
+      const help = form.querySelector('#topup-owed');
+      help.className = `help${o > EPS ? ' bad' : ''}`;
+      help.textContent = !id ? '' : o > EPS ? `Owes the fund ${fmt(o)}` : 'Owes nothing right now.';
+      if (form.dataset.member !== id) { form.dataset.member = id; if (o > EPS) form.amount.value = o; }
+    },
+    onSubmit: d => {
+      const amount = parseAmount(d.amount);
+      if (!d.memberId) return fail('Please pick the member.');
+      if (!d.date) return fail('Please enter a date.');
+      if (!(amount > 0)) return fail('Amount must be more than zero.');
+      if (d.date.slice(0, 4) !== Y() && !confirm(`This date is outside the active fund year (${Y()}). It will not count toward ${Y()}. Save anyway?`)) return false;
+      const o = owedOf(d.memberId);
+      if (amount > o + EPS && !confirm(`${memberName(d.memberId)} only owes ${fmt(o)}. Record ${fmt(amount)} anyway? The extra adds to their payout.`)) return false;
+      state.topups.push({ id: uid(), ts: Date.now(), memberId: d.memberId, date: d.date, amount, note: (d.note || '').trim() });
+      commit(`${fmt(amount)} top-up recorded for ${memberName(d.memberId)}`);
+    },
+  });
 }
 
 function viewersCard() {
@@ -1290,12 +1372,16 @@ function statement(m) {
       <span>Expected to date</span><span class="num">${fmt(r.expected)}</span>
       ${r.arrears > EPS ? `<span class="warn">Arrears</span><span class="num warn">${fmt(r.arrears)}</span>` : ''}
       ${r.deductionShare > EPS ? `<span>Less share of fund deductions</span><span class="num">− ${fmt(r.deductionShare)}</span>` : ''}
+      ${r.topup > EPS ? `<span>Top-ups paid</span><span class="num">${fmt(r.topup)}</span>` : ''}
       <span>Unpaid loan balance</span><span class="num">${fmt(r.loanBalance)}</span>
       <span class="total">Net contribution</span><span class="num total">${fmt(r.netContribution)}</span>
       <span>Earnings share (${r.heads} × ${fmt(c.earningsPerHead)})</span><span class="num">${fmt(r.earningsShare)}</span>
       <span>Less ${S().retentionPct}% carry-over</span><span class="num">− ${fmt(r.retainedShare)}</span>
-      <span class="total">Projected December payout</span><span class="num total">${fmt(r.payout)}</span>
+      ${r.owed > EPS
+        ? `<span class="total bad">Owes the fund</span><span class="num total bad">${fmt(r.owed)}</span>`
+        : `<span class="total">Projected December payout</span><span class="num total">${fmt(r.payout)}</span>`}
     </div>
+    ${r.owed > EPS ? `<p class="notice bad" style="margin-bottom:16px">${esc(m.name)}'s share of the fund deductions is more than their share of the fund. They need to pay ${fmt(r.owed)} into the fund (a top-up) so they end the year with no debt.</p>` : ''}
     <h3 style="margin-bottom:8px">Unpaid paydays</h3>
     <div class="alerts" style="margin-bottom:16px">${unpaid.length
       ? unpaid.map(u => `<span class="alert-chip warn">${paydayLabel(u.p)} · ${u.short + EPS < duesOf(m) ? 'short ' : ''}${fmt(u.short)}</span>`).join('')
@@ -1388,7 +1474,7 @@ const actions = {
     const m = memberById(id);
     openModal({
       title: `Statement — ${m.name}`, body: statement(m), wide: true,
-      footer: '<button type="button" data-modal-action="print-modal">Print</button><button type="button" class="primary" data-close>Close</button>',
+      footer: `${compute().rows.find(r => r.member.id === m.id)?.owed > EPS ? `<button type="button" data-modal-action="topup-from-statement" data-id="${m.id}">Record top-up</button>` : ''}<button type="button" data-modal-action="print-modal">Print</button><button type="button" class="primary" data-close>Close</button>`,
     });
   },
 
@@ -1486,6 +1572,13 @@ const actions = {
     commit('Entry deleted');
   },
 
+  'add-topup': ({ id }) => openTopup(id),
+  'delete-topup': ({ id }) => {
+    const t = state.topups.find(o => o.id === id);
+    if (!confirm(`Delete ${memberName(t.memberId)}'s ${fmt(t.amount)} top-up?`)) return;
+    state.topups = state.topups.filter(o => o.id !== id);
+    commit('Top-up deleted');
+  },
   'add-deduction': () => openDeduction(null),
   'edit-deduction': ({ id }) => openDeduction(state.deductions.find(o => o.id === id)),
   'delete-deduction': ({ id }) => {
@@ -1521,11 +1614,22 @@ const actions = {
     const c = compute();
     const open = c.openLoans;
     const unpaidDues = c.rows.filter(r => r.remainingDues > EPS);
+    const owing = c.rows.filter(r => r.owed > EPS);
+    if (owing.length) {
+      return alert([
+        `Year ${year} can't be closed yet: ${owing.length} member(s) still owe the fund after deductions.`,
+        '',
+        ...owing.map(r => `• ${r.member.name}: ${fmt(r.owed)}`),
+        '',
+        'Record their top-ups (Year-End → Record top-up) so everyone closes with no debt and the carry-over stays whole.',
+      ].join('\n'));
+    }
     const msg = [
       `Close fund year ${year}?`,
       '',
       `• Total fund balance: ${fmt(c.totalBalance)}`,
-      `• Payouts to members: ${fmt(sum(c.rows, r => r.payout))}`,
+      `• Payouts to members: ${fmt(sum(c.rows, r => Math.max(0, r.payout)))}`,
+      c.totalTopups > EPS ? `• Member top-ups included: ${fmt(c.totalTopups)}` : '',
       `• Carry-over to ${year + 1}: ${fmt(c.retained)}`,
       open.length ? `• ${open.length} open loan(s) totalling ${fmt(sum(open, li => li.balance))} will be marked paid via payout deduction (dated Dec 31).` : '',
       unpaidDues.length ? `• Note: ${unpaidDues.length} member(s) have not completed their dues — payouts use actual contributions.` : '',
@@ -1542,9 +1646,9 @@ const actions = {
     const f = compute(); // recompute with loans settled
     state.history.push({
       year, closedOn: todayISO(),
-      totalBalance: f.totalBalance, interestTotal: f.interestTotal, deducted: f.totalDeducted, retained: f.retained, distributable: f.distributable,
+      totalBalance: f.totalBalance, interestTotal: f.interestTotal, deducted: f.totalDeducted, topups: f.totalTopups, retained: f.retained, distributable: f.distributable,
       earningsPerHead: f.earningsPerHead, totalHeads: f.totalHeads,
-      payouts: c.rows.map(r => ({ memberId: r.member.id, name: r.member.name, heads: r.heads, contrib: r.contrib, deductionShare: r.deductionShare, earningsShare: r.earningsShare, netShare: r.netShare, loanDeducted: r.loanBalance, payout: r.payout })),
+      payouts: c.rows.map(r => ({ memberId: r.member.id, name: r.member.name, heads: r.heads, contrib: r.contrib, deductionShare: r.deductionShare, topup: r.topup, earningsShare: r.earningsShare, netShare: r.netShare, loanDeducted: r.loanBalance, payout: r.payout })),
     });
     S().openingByYear[String(year + 1)] = f.retained;
     S().year = year + 1;
@@ -1614,6 +1718,7 @@ const modalActions = {
     commit('Loan deleted');
   },
   'pay-from-details': ({ id }) => { closeModal(); actions['pay-loan']({ id }); },
+  'topup-from-statement': ({ id }) => { closeModal(); openTopup(id); },
 };
 
 function download(name, content, type) {
