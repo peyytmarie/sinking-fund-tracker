@@ -698,6 +698,7 @@ const views = {
           <div class="callout"><span style="font-size:22px">💰</span><div><div class="big">${fmt(c.earningsPerHead)} per head</div><div class="small muted">projected earnings from interest${c.opening ? ' and carry-over' : ''}, before the ${S().retentionPct}% carry-over</div></div></div>
         </div>
       </section>
+      ${canEdit() ? fundBreakdown(c) : ''}
 
       <section class="section">
         <div class="section-head"><h2>Members</h2>
@@ -1092,6 +1093,58 @@ const views = {
       </section>`;
   },
 };
+
+/** Admin-only overview of every peso in the fund: where it came from, where it is now, and how it splits in December. */
+function fundBreakdown(c) {
+  const principalRepaid = round2(c.paymentsIn - c.interestCollected);
+  const sumRows = f => round2(sum(c.rows, f));
+  const payouts = sumRows(r => r.payout);
+  const loansToDeduct = sumRows(r => r.loanBalance);
+  const owed = sumRows(r => r.owed);
+  const line = (label, amount, { sign = '', cls = '', hint = '' } = {}) =>
+    `<span>${label}${hint ? `<div class="small muted">${hint}</div>` : ''}</span><span class="num ${cls}">${sign}${fmt(amount)}</span>`;
+  const opt = (amount, ...a) => (Math.abs(amount) > EPS ? line(...a) : '');
+  return `
+      <section class="section">
+        <div class="section-head"><h2>Fund breakdown</h2><span class="badge accent">Admin only</span></div>
+        <div class="grid-2">
+          <div class="card pad">
+            <h3 style="margin-bottom:4px">Where the money is now</h3>
+            <p class="small muted" style="margin-bottom:12px">Everything that came in and went out in ${Y()}, as of ${fmtDate(c.today)}.</p>
+            <div class="summary-list">
+              ${opt(c.opening, `Carry-over from ${Number(Y()) - 1}`, c.opening, { sign: '+ ' })}
+              ${line('Member contributions', c.totalContrib, { sign: '+ ' })}
+              ${opt(c.totalTopups, 'Member top-ups', c.totalTopups, { sign: '+ ' })}
+              ${opt(c.paymentsIn, 'Loan payments received', c.paymentsIn, { sign: '+ ', hint: `${fmt(principalRepaid)} principal + ${fmt(c.interestCollected)} interest` })}
+              ${opt(c.otherIn, 'Other income', c.otherIn, { sign: '+ ' })}
+              ${opt(c.loansReleased, 'Loans released', c.loansReleased, { sign: '− ', cls: 'bad' })}
+              ${opt(c.totalDeducted, 'Fund deductions', c.totalDeducted, { sign: '− ', cls: 'bad', hint: 'e.g. year-end gathering' })}
+              ${opt(c.otherOut, 'Expenses', c.otherOut, { sign: '− ', cls: 'bad' })}
+              <div class="sep"></div>
+              ${line('<strong>Cash on hand</strong>', c.cash, { cls: 'big' })}
+              ${line('Out on loans (unpaid principal)', c.principalOutstanding, { sign: '+ ', hint: `${c.openLoans.length} open loan${c.openLoans.length === 1 ? '' : 's'}` })}
+              <div class="sep"></div>
+              ${line('<strong>Total fund value now</strong>', c.fundValue, { cls: 'big good' })}
+              ${opt(c.interestReceivable, 'Interest still to collect', c.interestReceivable, { sign: '+ ' })}
+              ${opt(c.interestReceivable, '<strong>Expected by year-end</strong>', round2(c.fundValue + c.interestReceivable), { cls: 'big' })}
+            </div>
+          </div>
+          <div class="card pad">
+            <h3 style="margin-bottom:4px">How it splits in December</h3>
+            <p class="small muted" style="margin-bottom:12px">Based on contributions so far. See <a href="#yearend">Year-End</a> for each member.</p>
+            <div class="summary-list">
+              ${line('Payouts to members', payouts, { hint: `${c.rows.filter(r => r.payout > EPS).length} of ${c.rows.length} members get a payout` })}
+              ${line(`Carry-over to ${Number(Y()) + 1} (${S().retentionPct}% of contributions)`, c.retained, { sign: '+ ' })}
+              ${opt(loansToDeduct, 'Unpaid loans', loansToDeduct, { sign: '+ ', hint: "stays in the fund, taken from the borrower's payout" })}
+              ${opt(owed, 'Top-ups still owed', owed, { sign: '− ', cls: 'bad', hint: c.rows.filter(r => r.owed > EPS).map(r => `${esc(r.member.name)} ${fmt(r.owed)}`).join(' · ') })}
+              <div class="sep"></div>
+              ${line('<strong>Total fund balance</strong>', c.totalBalance, { cls: 'big' })}
+            </div>
+            ${owed > EPS ? `<p class="notice bad small" style="margin-top:12px">${fmt(owed)} in top-ups is still owed. Once it's paid, the fund balance goes up by that amount and those members end the year at ₱0.</p>` : ''}
+          </div>
+        </div>
+      </section>`;
+}
 
 function deductionsCard() {
   const list = state.deductions.filter(inYear).sort(byDate);
