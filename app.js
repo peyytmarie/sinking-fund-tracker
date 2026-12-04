@@ -315,18 +315,14 @@ function compute({ includeRemainingDues = false } = {}) {
     r.contribForShare = round2(contribForShare);
     r.earningsShare = round2(earningsPerHead * r.heads);
     r.grossShare = round2(contribForShare + r.earningsShare);
-    // The carry-over is only taken from positive shares, so a member who owes doesn't shrink it.
-    r.retainedShare = round2(Math.max(0, r.grossShare) * retentionRate);
+    // Every member leaves a carry-over: a % of their own contributions (not top-ups or earnings).
+    r.retainedShare = round2(Math.max(0, r.contrib + (includeRemainingDues ? r.remainingDues : 0)) * retentionRate);
     r.netShare = round2(r.grossShare - r.retainedShare);
-    r.payout = round2(r.netShare - r.loanBalance);
-    // Owed: what the member must pay in (a top-up) so their payout is exactly zero. A top-up adds to their
-    // share like a contribution, so when it also has to cover a loan, the carry-over % applies to it too.
-    r.owed = 0;
-    if (r.payout < -EPS) {
-      const keep = 1 - retentionRate;
-      const need = r.loanBalance > EPS && keep > EPS ? r.loanBalance / keep - r.grossShare : -r.grossShare;
-      r.owed = Math.ceil(round2(need) * 100 - 1e-6) / 100;
-    }
+    // Each member must leave their own carry-over, loan or not. If their share (after deductions and any loan)
+    // can't cover it, what's missing, plus any deduction shortfall, is what they owe as a top-up.
+    const left = round2(r.netShare - r.loanBalance);
+    r.owed = left < -EPS ? round2(-left) : 0;
+    r.payout = round2(Math.max(0, left));
   }
   const retained = round2(sum(rows, r => r.retainedShare));
   const distributable = round2(totalBalance - retained);
@@ -977,9 +973,9 @@ const views = {
           </div>
           <ul class="formula" style="margin:14px 0 0;padding-left:18px">
             <li><strong>Gross share</strong> = own contributions${c.totalDeducted > EPS ? ' − their share of fund deductions' : ''} + (per-head earnings × heads)</li>
-            <li><strong>Net share</strong> = gross share − ${pct}% retained for ${next}</li>
+            <li><strong>Net share</strong> = gross share − ${pct}% of own contributions, retained for ${next} (every member leaves one)</li>
             <li><strong>Payout</strong> = net share − any unpaid loan balance (deducted)</li>
-            ${c.totalDeducted > EPS ? `<li>If deductions are more than a member's share, they <strong>owe the fund</strong> and pay a top-up before the year is closed. The ${pct}% is only taken from positive shares, so the carry-over stays whole.</li>` : ''}
+            ${c.totalDeducted > EPS ? `<li>If deductions are more than a member's share, they <strong>owe the fund</strong> the difference, including their own ${pct}% carry-over, and pay a top-up before the year is closed. Every member leaves their own carry-over; nobody covers someone else's.</li>` : ''}
           </ul>
         </div>
       </section>
@@ -1126,7 +1122,7 @@ function topupsSection() {
   if (!list.length && !owing.length) return '';
   return `
       <h3 style="margin:20px 0 8px">Member top-ups</h3>
-      <p class="muted small" style="margin-bottom:10px">When a member's share of the deductions is more than their share of the fund, they owe the difference. They pay it in as a top-up so they close the year with no debt. Top-ups count as their own money, so the carry-over isn't touched.</p>
+      <p class="muted small" style="margin-bottom:10px">When a member's share of the deductions is more than their share of the fund, they owe the difference. They pay it in as a top-up so they close the year with no debt. Every member must leave their own ${S().retentionPct}% carry-over, so if their share can't cover it, it's added to their top-up.</p>
       ${owing.length ? `<div class="alerts" style="margin-bottom:10px">${owing.map(r => `<span class="alert-chip bad">💸 ${esc(r.member.name)} owes ${fmt(r.owed)}</span>`).join('')}</div>` : ''}
       ${list.length ? `<div class="table-wrap" style="margin-bottom:12px"><table>
         <thead><tr><th>Date</th><th>Member</th><th>Note</th><th class="num">Amount</th><th></th></tr></thead>
@@ -1381,7 +1377,7 @@ function statement(m) {
         ? `<span class="total bad">Owes the fund</span><span class="num total bad">${fmt(r.owed)}</span>`
         : `<span class="total">Projected December payout</span><span class="num total">${fmt(r.payout)}</span>`}
     </div>
-    ${r.owed > EPS ? `<p class="notice bad" style="margin-bottom:16px">${esc(m.name)}'s share of the fund deductions is more than their share of the fund. They need to pay ${fmt(r.owed)} into the fund (a top-up) so they end the year with no debt.</p>` : ''}
+    ${r.owed > EPS ? `<p class="notice bad" style="margin-bottom:16px">${esc(m.name)}'s share of the fund deductions is more than their share of the fund. They need to pay ${fmt(r.owed)} into the fund (a top-up, which includes their own ${fmt(r.retainedShare)} carry-over) so they end the year with no debt.</p>` : ''}
     <h3 style="margin-bottom:8px">Unpaid paydays</h3>
     <div class="alerts" style="margin-bottom:16px">${unpaid.length
       ? unpaid.map(u => `<span class="alert-chip warn">${paydayLabel(u.p)} · ${u.short + EPS < duesOf(m) ? 'short ' : ''}${fmt(u.short)}</span>`).join('')
@@ -1648,7 +1644,7 @@ const actions = {
       year, closedOn: todayISO(),
       totalBalance: f.totalBalance, interestTotal: f.interestTotal, deducted: f.totalDeducted, topups: f.totalTopups, retained: f.retained, distributable: f.distributable,
       earningsPerHead: f.earningsPerHead, totalHeads: f.totalHeads,
-      payouts: c.rows.map(r => ({ memberId: r.member.id, name: r.member.name, heads: r.heads, contrib: r.contrib, deductionShare: r.deductionShare, topup: r.topup, earningsShare: r.earningsShare, netShare: r.netShare, loanDeducted: r.loanBalance, payout: r.payout })),
+      payouts: c.rows.map(r => ({ memberId: r.member.id, name: r.member.name, heads: r.heads, contrib: r.contrib, deductionShare: r.deductionShare, topup: r.topup, earningsShare: r.earningsShare, netShare: r.netShare, loanDeducted: r.loanBalance, payout: Math.max(0, r.payout) })),
     });
     S().openingByYear[String(year + 1)] = f.retained;
     S().year = year + 1;

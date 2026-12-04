@@ -40,7 +40,7 @@ In both modes, use **Settings → Export backup** regularly and keep the `.json`
 | Loan terms | 1 month @ 5%/mo, 2 months @ 4%/mo, 3 months @ 3%/mo |
 | Loan cut-off | Every loan must be fully paid by the end of the last contribution month (Nov 30). So the last release is Oct 31 and October loans are 1 month only (September: up to 2 months) |
 | Loan interest | Flat on principal: ₱10,000 × 4% × 2 mo = ₱800 interest, ₱10,800 total, paid in 2 equal monthly installments |
-| Year-end retention | 10% of the total fund balance carries over to next year |
+| Year-end retention | 10% of each member's contributions carries over to next year |
 | Interest sharing | Divided equally per registered head |
 
 You can change all of these in **Settings**. Each loan keeps the rate it was released at.
@@ -56,9 +56,9 @@ You can change all of these in **Settings**. Each loan keeps the rate it was rel
   - Earnings pool = carry-over + interest + (other income − expenses), divided equally per head
   - Deductions are taken from the contributions of the members sharing them, split equally per member whatever their heads (each sharer's part = amount ÷ number of sharers). Each deduction can be shared by everyone or only some members.
   - Gross share = own contributions + own top-ups − share of deductions + per-head earnings × heads
-  - Net share = gross share − 10% (retained). The 10% is only taken from positive shares, so a member who owes doesn't shrink the carry-over.
+  - Net share = gross share − 10% of own contributions (retained). Every member leaves a carry-over, including members who owe.
   - **Payout = net share − any unpaid loan balance**
-  - **Owes the fund:** if a member's payout would be below zero (their share of deductions is more than their share of the fund), the app shows what they owe instead. They pay it in as a **top-up** so they close the year with no debt. The year can't be closed until every member who owes has a top-up recorded.
+  - **Owes the fund:** if a member's payout would be below zero (their share of deductions is more than their share of the fund), the app shows what they owe instead. They pay it in as a **top-up** so they close the year with no debt. Every member must leave their own 10% carry-over (loan or not), so if their share can't cover it, it's added to their top-up. Nobody covers another member's carry-over. The year can't be closed until every member who owes has a top-up recorded.
 
 Last year's carry-over is shared per head along with the interest, so the fund never builds up money that belongs to nobody.
 
